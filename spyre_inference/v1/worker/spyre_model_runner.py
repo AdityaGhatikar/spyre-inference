@@ -638,6 +638,14 @@ class TorchSpyreModelRunner(GPUModelRunner):
         )
         self.sampler.greedy_sample = greedy_sample  # ty: ignore[invalid-assignment]
 
+        from spyre_inference.v1.rejection_sampler import SpyreRejectionSampler
+
+        self.rejection_sampler = SpyreRejectionSampler(
+            sampler=self.sampler,
+            spec_config=vllm_config.speculative_config,
+            device=self.device,
+        )
+
         # Keep self.device as CPU so buffer management (scatter, copy) stays
         # on CPU. _SpyreModelWrapper converts input_ids/positions to Spyre
         # int64 at the model boundary.
