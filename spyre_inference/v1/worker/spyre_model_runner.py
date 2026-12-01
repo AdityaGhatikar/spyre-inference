@@ -696,9 +696,14 @@ class TorchSpyreModelRunner(GPUModelRunner):
         if self.lora_config:
             raise NotImplementedError("LoRA adapters are not yet implemented and tested for Spyre.")
 
-        if hasattr(self, "drafter"):
+        spec_config = self.vllm_config.speculative_config
+        if hasattr(self, "drafter") and (
+            spec_config is None or spec_config.method != "custom_class"
+        ):
             raise NotImplementedError(
-                "Models with a drafter model are not yet implemented and tested for Spyre."
+                "TorchSpyreModelRunner does not support vLLM's built-in "
+                "draft-model path. Use speculative_config.method='custom_class' "
+                "with spyre_inference.spec_decode.draft_proposer.SpyreDraftProposer."
             )
 
         # Restore original RoPE frequencies and attention scale corrupted by the

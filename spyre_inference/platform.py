@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 import functools
 import importlib.metadata
 import math
@@ -51,6 +52,13 @@ logger = init_logger(__name__)
 # accepted only when asked for explicitly. Both are 2 bytes wide, so every
 # stick-alignment constant in this plugin holds for either.
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
+
+
+class _DraftDeviceAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        os.environ["SPYRE_DRAFT_DEVICE"] = values
+        if hasattr(namespace, self.dest):
+            delattr(namespace, self.dest)
 
 
 def _disable_torch_accelerator() -> None:
@@ -176,6 +184,22 @@ class TorchSpyrePlatform(CpuPlatform):
         # `register()` cyclically re-imports arg_utils during platform
         # discovery, and the swallowed ImportError silently downgrades us
         # to CpuPlatform.
+        if parser is not None and not getattr(parser, "_spyre_draft_device_added", False):
+            parser.add_argument(
+                "--draft-device",
+                choices=("nnpa", "spyre"),
+                action=_DraftDeviceAction,
+                dest="_spyre_draft_device",
+                default=argparse.SUPPRESS,
+                help=(
+                    "Run the draft model on NNPA in a lazily started worker "
+                    "process, or on Spyre in the vLLM worker. Requires "
+                    "--speculative-config method='draft_model' with a "
+                    "standalone draft LM."
+                ),
+            )
+            setattr(parser, "_spyre_draft_device_added", True)
+
         from vllm.engine.arg_utils import EngineArgs
 
         original = EngineArgs._set_default_max_num_seqs_and_batched_tokens_args
@@ -646,8 +670,58 @@ class TorchSpyrePlatform(CpuPlatform):
             )
 
     @classmethod
+    def _apply_draft_device(cls, vllm_config: VllmConfig) -> None:
+        draft_device = os.environ.get("SPYRE_DRAFT_DEVICE")
+        if draft_device is None:
+            return
+        if draft_device not in ("nnpa", "spyre"):
+            raise ValueError(
+                f"SPYRE_DRAFT_DEVICE={draft_device!r} must be 'nnpa' or 'spyre'"
+            )
+        if vllm_config.parallel_config.tensor_parallel_size != 1:
+            raise ValueError(
+                "--draft-device currently requires --tensor-parallel-size 1; "
+                "the draft model is not sharded and each rank would start its "
+                "own draft worker."
+            )
+
+        spec = vllm_config.speculative_config
+        if spec is None:
+            raise ValueError("--draft-device requires --speculative-config")
+        if spec.method == "custom_class":
+            if not os.environ.get("SPYRE_DRAFT_MODEL"):
+                raise ValueError(
+                    "method='custom_class' with --draft-device requires "
+                    "SPYRE_DRAFT_MODEL"
+                )
+            return
+        if spec.method != "draft_model":
+            raise ValueError(
+                f"--draft-device does not support speculative method "
+                f"{spec.method!r}. Use method='draft_model' with a standalone "
+                "draft LM; dflash/eagle/mtp need target hidden states."
+            )
+
+        if spec.model is None:
+            raise ValueError("method='draft_model' requires a draft model")
+        os.environ["SPYRE_DRAFT_MODEL"] = spec.model
+        spec.method = "custom_class"
+        spec.model = "spyre_inference.spec_decode.draft_proposer.SpyreDraftProposer"
+        spec.draft_model_config = spec.target_model_config
+        spec.draft_parallel_config = spec.target_parallel_config
+        spec.prompt_lookup_max = 0
+        spec.prompt_lookup_min = 0
+        logger.info(
+            "Draft device %s selected; using custom-class proposer for %s",
+            draft_device,
+            os.environ["SPYRE_DRAFT_MODEL"],
+        )
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         cls.log_server_boot(vllm_config)
+
+        cls._apply_draft_device(vllm_config)
 
         # A bare VllmConfig() (no model) reaches this hook too; guard each
         # model_config access like upstream CpuPlatform.
