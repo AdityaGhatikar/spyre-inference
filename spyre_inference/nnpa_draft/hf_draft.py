@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,10 +63,21 @@ class HFDraftModel:
         self.model = model
 
     def generate(self, prompts: list[list[int]], k: int) -> list[list[int]]:
-        if k <= 0:
-            return [[] for _ in prompts]
         if not prompts:
             return []
+        batch_size = max(1, int(os.environ.get("SPYRE_DRAFT_BATCH_SIZE", "8")))
+        if len(prompts) <= batch_size:
+            return self._generate_batch(prompts, k)
+        drafts: list[list[int]] = []
+        for start in range(0, len(prompts), batch_size):
+            drafts.extend(self._generate_batch(prompts[start : start + batch_size], k))
+        return drafts
+
+    def _generate_batch(
+        self, prompts: list[list[int]], k: int
+    ) -> list[list[int]]:
+        if k <= 0:
+            return [[] for _ in prompts]
         if self.model is None:
             self.load()
 

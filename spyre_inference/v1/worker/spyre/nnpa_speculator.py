@@ -136,8 +136,35 @@ class _NnpaWorker:
             return response["drafts"]
 
 
+class _SpyreLocalWorker:
+    """Draft model loaded in the vLLM worker and moved to Spyre."""
+
+    def __init__(self, model: str, max_prompt_tokens: int) -> None:
+        self.model = model
+        self.max_prompt_tokens = max_prompt_tokens
+        self._draft: Any = None
+
+    def close(self) -> None:
+        self._draft = None
+
+    def generate(self, prompts: list[list[int]], k: int) -> list[list[int]]:
+        if self._draft is None:
+            from spyre_inference.nnpa_draft.hf_draft import DraftConfig, HFDraftModel
+
+            logger.info("Loading draft model %s on Spyre", self.model)
+            self._draft = HFDraftModel(
+                DraftConfig(
+                    model=self.model,
+                    device="spyre",
+                    dtype=torch.float16,
+                    max_prompt_tokens=self.max_prompt_tokens,
+                )
+            )
+        return self._draft.generate(prompts, k)
+
+
 class SpyreNnpaSpeculator(BaseSpeculator):
-    """Token-id-only speculator that delegates drafting to NNPA."""
+    """Token-id-only speculator with a remote NNPA or local Spyre draft."""
 
     num_query_per_req = 1
     num_extra_query_per_req = 0
@@ -163,6 +190,13 @@ class SpyreNnpaSpeculator(BaseSpeculator):
                 str(min(2048, self.max_model_len)),
             )
         )
+        self.mode = os.environ.get("SPYRE_DRAFT_DEVICE", "nnpa").lower()
+        if self.mode not in ("nnpa", "spyre"):
+            raise ValueError("SPYRE_DRAFT_DEVICE must be 'nnpa' or 'spyre'")
+        self._tp_group: Any = None
+        self._tp_rank = 0
+        self._tp_size = 1
+        self._tp_src = 0
 
         self.draft_tokens = torch.zeros(
             (self.max_num_reqs, self.num_speculative_steps),
@@ -178,17 +212,23 @@ class SpyreNnpaSpeculator(BaseSpeculator):
 
         model_path = spec.draft_model_config.model
         if not model_path:
-            raise ValueError("--draft-device nnpa requires a draft model path")
-        if not os.environ.get("SPYRE_NNPA_PYTHONPATH"):
+            raise ValueError("SPYRE_DRAFT_DEVICE requires a draft model path")
+        if self.mode == "nnpa" and not os.environ.get("SPYRE_NNPA_PYTHONPATH"):
             raise ValueError(
                 "SPYRE_NNPA_PYTHONPATH must point at the extracted torch_nnpa wheel"
             )
         logger.info(
-            "Draft device: nnpa; draft model: %s; k=%d",
+            "Draft device: %s; draft model: %s; k=%d",
+            self.mode,
             model_path,
             self.num_speculative_steps,
         )
-        self._worker = _NnpaWorker(model_path, self.max_prompt_tokens)
+        if self.mode == "nnpa":
+            self._worker: _NnpaWorker | _SpyreLocalWorker = _NnpaWorker(
+                model_path, self.max_prompt_tokens
+            )
+        else:
+            self._worker = _SpyreLocalWorker(model_path, self.max_prompt_tokens)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         pass
@@ -229,21 +269,41 @@ class SpyreNnpaSpeculator(BaseSpeculator):
         )
         if dummy_run or k <= 0 or num_reqs == 0:
             return out
+
+        tp_group, tp_rank, tp_size, tp_src = self._tp()
+        if tp_size > 1 and tp_rank != 0:
+            torch.distributed.broadcast(
+                out, src=tp_src, group=tp_group.cpu_group
+            )
+            return out
         if self.req_states is None:
             raise RuntimeError("SpyreNnpaSpeculator requires RequestState")
 
         prompts, indices = self._build_prompts(input_batch, last_sampled)
-        if not prompts:
-            return out
-
-        drafts = self._worker.generate(prompts, k)
-        for index, draft in zip(indices, drafts):
-            values = [int(token) for token in draft[:k]]
-            if values:
-                out[index, : len(values)] = torch.tensor(
-                    values, dtype=torch.int64, device=self.device
-                )
+        if prompts:
+            drafts = self._worker.generate(prompts, k)
+            for index, draft in zip(indices, drafts):
+                values = [int(token) for token in draft[:k]]
+                if values:
+                    out[index, : len(values)] = torch.tensor(
+                        values, dtype=torch.int64, device=self.device
+                    )
+        if tp_size > 1:
+            torch.distributed.broadcast(
+                out, src=tp_src, group=tp_group.cpu_group
+            )
         return out
+
+    def _tp(self) -> tuple[Any, int, int, int]:
+        if self._tp_group is None:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            group = get_tp_group()
+            self._tp_group = group
+            self._tp_rank = group.rank_in_group
+            self._tp_size = group.world_size
+            self._tp_src = group.ranks[0]
+        return self._tp_group, self._tp_rank, self._tp_size, self._tp_src
 
     def _build_prompts(
         self,

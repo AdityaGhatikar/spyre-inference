@@ -17,7 +17,7 @@ import os
 import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
-MAX_NNPA_DRAFT_BATCH_SIZE = 4
+MAX_NNPA_DRAFT_BATCH_SIZE = 32
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -35,9 +35,13 @@ def normalize_speculative_config(engine_args) -> None:
         if engine_args.enable_prefix_caching is None:
             engine_args.enable_prefix_caching = False
         return
-    if os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa" and method == "draft_model":
+    if os.environ.get("SPYRE_DRAFT_DEVICE") in ("nnpa", "spyre") and method == "draft_model":
+        spec = dict(spec)
         if engine_args.enable_prefix_caching is None:
             engine_args.enable_prefix_caching = False
+        if "max_model_len" not in spec and engine_args.max_model_len is not None:
+            spec["max_model_len"] = engine_args.max_model_len
+        engine_args.speculative_config = spec
 
 
 def validate_dflash_config(config) -> None:
@@ -153,55 +157,52 @@ def validate_nnpa_draft_config(config) -> None:
     draft_device = os.environ.get("SPYRE_DRAFT_DEVICE")
     if draft_device is None:
         return
-    if draft_device != "nnpa":
-        raise ValueError(
-            "SPYRE_DRAFT_DEVICE must be 'nnpa'; standalone draft decoding on "
-            "Spyre is not supported"
-        )
+    if draft_device not in ("nnpa", "spyre"):
+        raise ValueError("SPYRE_DRAFT_DEVICE must be 'nnpa' or 'spyre'")
 
     spec = config.speculative_config
     if spec is None:
-        raise ValueError("--draft-device nnpa requires --speculative-config")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires --speculative-config")
     if not spec.uses_draft_model():
         raise ValueError(
-            "--draft-device nnpa supports only method='draft_model'"
+            "SPYRE_DRAFT_DEVICE supports only method='draft_model'"
         )
     draft = spec.draft_model_config
     if draft is None:
-        raise ValueError("--draft-device nnpa requires a draft model")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires a draft model")
 
     parallel = config.parallel_config
-    if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
-        raise ValueError("--draft-device nnpa requires TP=1 and PP=1")
+    if parallel.tensor_parallel_size < 1 or parallel.pipeline_parallel_size != 1:
+        raise ValueError("SPYRE_DRAFT_DEVICE requires TP>=1 and PP=1")
     if config.scheduler_config.max_num_seqs > MAX_NNPA_DRAFT_BATCH_SIZE:
         raise ValueError(
-            f"--draft-device nnpa supports max_num_seqs <= "
+            f"SPYRE_DRAFT_DEVICE supports max_num_seqs <= "
             f"{MAX_NNPA_DRAFT_BATCH_SIZE}"
         )
     if config.model_config.dtype != torch.float16:
-        raise ValueError("--draft-device nnpa requires float16")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires float16")
     if config.model_config.quantization is not None or draft.quantization is not None:
-        raise ValueError("--draft-device nnpa requires unquantized weights")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires unquantized weights")
     if spec.enable_adaptive_verification:
         raise ValueError(
-            "--draft-device nnpa does not provide draft confidence logits; "
+            "SPYRE_DRAFT_DEVICE does not provide draft confidence logits; "
             "disable adaptive verification"
         )
     if spec.draft_sample_method != "greedy":
-        raise ValueError("--draft-device nnpa uses greedy draft proposals")
+        raise ValueError("SPYRE_DRAFT_DEVICE uses greedy draft proposals")
     if spec.use_heterogeneous_vocab:
-        raise ValueError("--draft-device nnpa requires the target vocabulary")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires the target vocabulary")
     if config.model_config.is_multimodal_model or draft.is_multimodal_model:
-        raise ValueError("--draft-device nnpa supports text-only models")
+        raise ValueError("SPYRE_DRAFT_DEVICE supports text-only models")
     if spec.num_speculative_tokens is None or spec.num_speculative_tokens < 1:
-        raise ValueError("--draft-device nnpa requires num_speculative_tokens >= 1")
+        raise ValueError("SPYRE_DRAFT_DEVICE requires num_speculative_tokens >= 1")
 
     minimum_budget = config.scheduler_config.max_num_seqs * (
         spec.num_speculative_tokens + 2
     )
     if config.scheduler_config.max_num_batched_tokens < minimum_budget:
         raise ValueError(
-            "--draft-device nnpa requires max_num_batched_tokens >= "
+            "SPYRE_DRAFT_DEVICE requires max_num_batched_tokens >= "
             f"{minimum_budget} for the target and draft slots"
         )
 
@@ -209,6 +210,6 @@ def validate_nnpa_draft_config(config) -> None:
     draft_vocab = draft.get_vocab_size()
     if target_vocab != draft_vocab:
         raise ValueError(
-            f"--draft-device nnpa requires the target vocabulary "
+            f"SPYRE_DRAFT_DEVICE requires the target vocabulary "
             f"({target_vocab}) and draft vocabulary ({draft_vocab}) to match"
         )
