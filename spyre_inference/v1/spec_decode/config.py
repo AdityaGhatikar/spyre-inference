@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
+MAX_NNPA_DRAFT_BATCH_SIZE = 4
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -27,11 +30,14 @@ def normalize_speculative_config(engine_args) -> None:
         # Match vLLM's name-based detection before it applies cache defaults.
         if "dflash" in model and "eagle-" not in model and "eagle3" not in model:
             method = "dflash"
-    if method != "dflash":
+    if method == "dflash":
+        engine_args.speculative_config = spec | {"method": "dflash"}
+        if engine_args.enable_prefix_caching is None:
+            engine_args.enable_prefix_caching = False
         return
-    engine_args.speculative_config = spec | {"method": "dflash"}
-    if engine_args.enable_prefix_caching is None:
-        engine_args.enable_prefix_caching = False
+    if os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa" and method == "draft_model":
+        if engine_args.enable_prefix_caching is None:
+            engine_args.enable_prefix_caching = False
 
 
 def validate_dflash_config(config) -> None:
@@ -140,3 +146,67 @@ def validate_dflash_config(config) -> None:
         "sample_from_anchor", False
     ):
         raise ValueError("Spyre XPress requires a fixed anchor in slot zero")
+
+
+def validate_nnpa_draft_config(config) -> None:
+    """Validate the standalone AR draft model when it is routed to NNPA."""
+    draft_device = os.environ.get("SPYRE_DRAFT_DEVICE")
+    if draft_device is None:
+        return
+    if draft_device != "nnpa":
+        raise ValueError(
+            "SPYRE_DRAFT_DEVICE must be 'nnpa'; standalone draft decoding on "
+            "Spyre is not supported"
+        )
+
+    spec = config.speculative_config
+    if spec is None:
+        raise ValueError("--draft-device nnpa requires --speculative-config")
+    if not spec.uses_draft_model():
+        raise ValueError(
+            "--draft-device nnpa supports only method='draft_model'"
+        )
+    draft = spec.draft_model_config
+    if draft is None:
+        raise ValueError("--draft-device nnpa requires a draft model")
+
+    parallel = config.parallel_config
+    if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+        raise ValueError("--draft-device nnpa requires TP=1 and PP=1")
+    if config.scheduler_config.max_num_seqs > MAX_NNPA_DRAFT_BATCH_SIZE:
+        raise ValueError(
+            f"--draft-device nnpa supports max_num_seqs <= "
+            f"{MAX_NNPA_DRAFT_BATCH_SIZE}"
+        )
+    if config.model_config.dtype != torch.float16:
+        raise ValueError("--draft-device nnpa requires float16")
+    if config.model_config.quantization is not None or draft.quantization is not None:
+        raise ValueError("--draft-device nnpa requires unquantized weights")
+    if spec.enable_adaptive_verification:
+        raise ValueError(
+            "--draft-device nnpa does not provide draft confidence logits; "
+            "disable adaptive verification"
+        )
+    if spec.draft_sample_method != "greedy":
+        raise ValueError("--draft-device nnpa uses greedy draft proposals")
+    if spec.use_heterogeneous_vocab:
+        raise ValueError("--draft-device nnpa requires the target vocabulary")
+    if spec.num_speculative_tokens is None or spec.num_speculative_tokens < 1:
+        raise ValueError("--draft-device nnpa requires num_speculative_tokens >= 1")
+
+    minimum_budget = config.scheduler_config.max_num_seqs * (
+        spec.num_speculative_tokens + 2
+    )
+    if config.scheduler_config.max_num_batched_tokens < minimum_budget:
+        raise ValueError(
+            "--draft-device nnpa requires max_num_batched_tokens >= "
+            f"{minimum_budget} for the target and draft slots"
+        )
+
+    target_vocab = config.model_config.get_vocab_size()
+    draft_vocab = draft.get_vocab_size()
+    if target_vocab != draft_vocab:
+        raise ValueError(
+            f"--draft-device nnpa requires the target vocabulary "
+            f"({target_vocab}) and draft vocabulary ({draft_vocab}) to match"
+        )

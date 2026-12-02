@@ -19,6 +19,10 @@ import os
 import signal
 import threading
 
+# Keep the NNPA draft worker from autoloading a PrivateUse1 backend before it
+# explicitly imports torch_nnpa. The Spyre worker calls torch_spyre._autoload().
+os.environ.setdefault("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+
 import torch
 
 __version__ = importlib.metadata.version("spyre_inference")

@@ -18,6 +18,7 @@ A thin coordinator: every method here delegates to the component module
 that owns the concern.
 """
 
+import os
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -34,7 +35,10 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.spec_decode.config import validate_dflash_config
+from spyre_inference.v1.spec_decode.config import (
+    validate_dflash_config,
+    validate_nnpa_draft_config,
+)
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
@@ -48,10 +52,23 @@ class SpyreModelRunnerV2(GPUModelRunner):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         validate_dflash_config(vllm_config)
+        validate_nnpa_draft_config(vllm_config)
         super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
         if self.speculator is not None:
-            self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
+            if self.speculative_config.use_dflash():
+                self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
+            elif (
+                self.speculative_config.uses_draft_model()
+                and os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa"
+            ):
+                from spyre_inference.v1.worker.spyre.nnpa_speculator import (
+                    SpyreNnpaSpeculator,
+                )
+
+                self.speculator = SpyreNnpaSpeculator(
+                    vllm_config, self.device, self.req_states
+                )
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
         self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
         # Set by load_model.
