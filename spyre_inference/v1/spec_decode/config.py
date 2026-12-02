@@ -191,6 +191,8 @@ def validate_nnpa_draft_config(config) -> None:
         raise ValueError("--draft-device nnpa uses greedy draft proposals")
     if spec.use_heterogeneous_vocab:
         raise ValueError("--draft-device nnpa requires the target vocabulary")
+    if config.model_config.is_multimodal_model or draft.is_multimodal_model:
+        raise ValueError("--draft-device nnpa supports text-only models")
     if spec.num_speculative_tokens is None or spec.num_speculative_tokens < 1:
         raise ValueError("--draft-device nnpa requires num_speculative_tokens >= 1")
 
