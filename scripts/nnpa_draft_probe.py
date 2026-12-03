@@ -138,29 +138,45 @@ def main() -> int:
                 use_cache=True,
             )
 
-    def decode():
+    def prefill_state():
+        out = prefill()
+        next_token = out.logits[:, -1].argmax(dim=-1, keepdim=True)
+        return out.past_key_values, next_token, encoded["attention_mask"]
+
+    def decode_loop(past, next_token, mask):
         with torch.inference_mode():
-            return model.generate(
-                input_ids=encoded["input_ids"],
-                attention_mask=encoded["attention_mask"],
-                max_new_tokens=args.tokens,
-                do_sample=False,
-                use_cache=True,
-                pad_token_id=tokenizer.pad_token_id,
-            )
+            for _ in range(args.tokens):
+                mask = torch.cat(
+                    [mask, torch.ones((mask.shape[0], 1), dtype=mask.dtype)], dim=1
+                )
+                out = model(
+                    input_ids=next_token,
+                    attention_mask=mask,
+                    past_key_values=past,
+                    use_cache=True,
+                )
+                past = out.past_key_values
+                next_token = out.logits[:, -1].argmax(dim=-1, keepdim=True)
+            return next_token
+
+    def decode():
+        past, next_token, mask = prefill_state()
+        return decode_loop(past, next_token, mask)
 
     prefill_ms, _ = timed(prefill, args.repeats)
     if args.profile:
+        past, next_token, mask = prefill_state()
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU],
             record_shapes=False,
         ) as prof:
-            output = decode()
+            decode_loop(past, next_token, mask)
         print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=40))
         decode_ms = 0.0
     else:
-        decode_ms, output = timed(decode, args.repeats)
-    generated = output.shape[1] - encoded["input_ids"].shape[1]
+        decode_total_ms, _ = timed(decode, args.repeats)
+        decode_ms = max(0.0, decode_total_ms - prefill_ms)
+    generated = args.tokens
     per_token = decode_ms / max(generated, 1)
     per_request = per_token / max(args.batch_size, 1)
     print(
