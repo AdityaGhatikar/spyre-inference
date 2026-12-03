@@ -209,7 +209,11 @@ uint8_t* aligned_workspace(int64_t bytes) {
 // Decode-sized M runs on the CPU cores instead of the NNPA: a matmul with few
 // rows is bound by streaming the weight, which the NNPA does at well below
 // memory bandwidth. All threads read the same stickified DLFLOAT16 weight.
-constexpr int64_t kGemvMaxM = 8;
+// GCC 14.4 miscompiles the VXE DLFLOAT16 widen intrinsic when it is
+// instantiated for c10::Half. Keep the host GEMV path compiled out until that
+// is fixed; the zDNN matmul path handles every M, including decode rows.
+constexpr int64_t kGemvMaxM = 0;
+constexpr int64_t kGemvArrayM = 8;
 // Rows of a 64-column group swept at a time (32 KB of DLFLOAT16), so the four
 // 16-column tiles reuse it from L1 and each line is fetched from memory once.
 constexpr int64_t kGemvKBlock = 256;
@@ -295,7 +299,7 @@ void gemv_packed_linear(scalar_t* out, int64_t ldo, const scalar_t* mat1,
   };
 
   at::parallel_for(0, groups * splits, 1, [&](int64_t begin, int64_t end) {
-    alignas(64) float c[kGemvMaxM * kStickCols];
+    alignas(64) float c[kGemvArrayM * kStickCols];
     for (int64_t item = begin; item < end; ++item) {
       const int64_t g = item / splits;
       const int64_t s = item % splits;
@@ -437,19 +441,21 @@ void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
 
   uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
   uint8_t* b_base = w_base + stick_bytes(K, N);
-  if (M <= kGemvMaxM) {
-    AT_DISPATCH_SWITCH(
-        mat1.scalar_type(), "zdnn_gemv",
-        AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-          gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
-                                       mat1.data_ptr<scalar_t>(),
-                                       mat1.stride(0), w_base, b_base, M, N, K);
-        }) AT_DISPATCH_CASE(at::kFloat, [&] {
-          gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
-                                       mat1.data_ptr<scalar_t>(),
-                                       mat1.stride(0), w_base, b_base, M, N, K);
-        }));
-    return;
+  if constexpr (kGemvMaxM > 0) {
+    if (M <= kGemvMaxM) {
+      AT_DISPATCH_SWITCH(
+          mat1.scalar_type(), "zdnn_gemv",
+          AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
+            gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
+                                         mat1.data_ptr<scalar_t>(),
+                                         mat1.stride(0), w_base, b_base, M, N, K);
+          }) AT_DISPATCH_CASE(at::kFloat, [&] {
+            gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
+                                         mat1.data_ptr<scalar_t>(),
+                                         mat1.stride(0), w_base, b_base, M, N, K);
+          }));
+      return;
+    }
   }
 
   const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
