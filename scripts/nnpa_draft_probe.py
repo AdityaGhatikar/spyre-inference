@@ -88,6 +88,7 @@ def main() -> int:
     parser.add_argument("--tokens", type=int, default=8)
     parser.add_argument("--prompt-tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--profile", action="store_true")
     parser.add_argument(
         "--dtype", choices=("float16", "float32", "bfloat16"), default="float16"
     )
@@ -149,7 +150,16 @@ def main() -> int:
             )
 
     prefill_ms, _ = timed(prefill, args.repeats)
-    decode_ms, output = timed(decode, args.repeats)
+    if args.profile:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU],
+            record_shapes=False,
+        ) as prof:
+            output = decode()
+        print(prof.key_averages().table(sort_by="cpu_time_total", row_limit=40))
+        decode_ms = 0.0
+    else:
+        decode_ms, output = timed(decode, args.repeats)
     generated = output.shape[1] - encoded["input_ids"].shape[1]
     per_token = decode_ms / max(generated, 1)
     per_request = per_token / max(args.batch_size, 1)
