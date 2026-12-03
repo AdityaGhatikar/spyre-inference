@@ -32,7 +32,6 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from spyre_inference.v1.attention.backends.spyre_attn import (
-    SpyrePagedKVCache,
     allocate_staging_buffers,
 )
 from spyre_inference.v1.spec_decode.config import (
@@ -60,17 +59,17 @@ class SpyreModelRunnerV2(GPUModelRunner):
                 self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
             elif (
                 self.speculative_config.uses_draft_model()
-                and os.environ.get("SPYRE_DRAFT_DEVICE") in ("nnpa", "spyre")
+                and os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa"
             ):
-                from spyre_inference.v1.worker.spyre.nnpa_speculator import (
-                    SpyreNnpaSpeculator,
+                from spyre_inference.v1.worker.spyre.nnpa_draft_speculator import (
+                    SpyreNnpaDraftSpeculator,
                 )
 
-                self.speculator = SpyreNnpaSpeculator(
-                    vllm_config, self.device, self.req_states
+                self.speculator = SpyreNnpaDraftSpeculator(
+                    vllm_config, self.device
                 )
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
-        self.spyre_kv_caches: dict[str, SpyrePagedKVCache] = {}
+        self.spyre_kv_caches: dict[str, Any] = {}
         # Set by load_model.
         self.pooling_on_spyre = False
 

@@ -331,13 +331,13 @@ class TorchSpyrePlatform(CpuPlatform):
         if parser is not None and not getattr(parser, "_spyre_draft_device_added", False):
             parser.add_argument(
                 "--draft-device",
-                choices=("nnpa", "spyre"),
+                choices=("nnpa",),
                 action=_DraftDeviceAction,
                 dest="_spyre_draft_device",
                 default=argparse.SUPPRESS,
                 help=(
-                    "Run a standalone draft model on NNPA. Requires "
-                    "--speculative-config method='draft_model' and TP=1."
+                    "Run the standalone draft on the host with its linears on the "
+                    "NNPA. Requires --speculative-config method='draft_model'."
                 ),
             )
             setattr(parser, "_spyre_draft_device_added", True)
@@ -873,7 +873,7 @@ class TorchSpyrePlatform(CpuPlatform):
             "speculative decoding other than DFlash/XPress": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
-                and os.environ.get("SPYRE_DRAFT_DEVICE") not in ("nnpa", "spyre")
+                and os.environ.get("SPYRE_DRAFT_DEVICE") != "nnpa"
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),

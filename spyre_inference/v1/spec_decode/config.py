@@ -35,10 +35,8 @@ def normalize_speculative_config(engine_args) -> None:
         if engine_args.enable_prefix_caching is None:
             engine_args.enable_prefix_caching = False
         return
-    if os.environ.get("SPYRE_DRAFT_DEVICE") in ("nnpa", "spyre") and method == "draft_model":
+    if os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa" and method == "draft_model":
         spec = dict(spec)
-        if engine_args.enable_prefix_caching is None:
-            engine_args.enable_prefix_caching = False
         if "max_model_len" not in spec and engine_args.max_model_len is not None:
             spec["max_model_len"] = engine_args.max_model_len
         engine_args.speculative_config = spec
@@ -157,8 +155,11 @@ def validate_nnpa_draft_config(config) -> None:
     draft_device = os.environ.get("SPYRE_DRAFT_DEVICE")
     if draft_device is None:
         return
-    if draft_device not in ("nnpa", "spyre"):
-        raise ValueError("SPYRE_DRAFT_DEVICE must be 'nnpa' or 'spyre'")
+    if draft_device != "nnpa":
+        raise ValueError(
+            "SPYRE_DRAFT_DEVICE currently supports only 'nnpa': the host-resident "
+            "draft with zDNN linears replaces the HF-on-Spyre path"
+        )
 
     spec = config.speculative_config
     if spec is None:

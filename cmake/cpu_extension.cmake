@@ -57,6 +57,25 @@ set(SPYRE_EXT_SRC
   "csrc/cpu/mrv2_spec_decode_kernels.cpp"
   "csrc/cpu/topk_topp_sampler.cpp"
   "csrc/cpu/torch_bindings.cpp")
+set(SPYRE_EXT_LIBS ${OPEN_MP})
+
+# zDNN offloads the draft model's linears to the NNPA (z16+). It is available only
+# on s390x and is optional at build time; without it the zDNN draft path is
+# unavailable rather than silently running its linears on the host.
+if (S390_FOUND)
+  find_path(ZDNN_INCLUDE_DIR zdnn.h)
+  find_library(ZDNN_LIB zdnn)
+  if (ZDNN_INCLUDE_DIR AND ZDNN_LIB)
+    message(STATUS "zDNN found: ${ZDNN_LIB}")
+    list(APPEND SPYRE_EXT_SRC "csrc/cpu/zdnn_linear.cpp")
+    list(APPEND SPYRE_EXT_LIBS ${ZDNN_LIB})
+    list(APPEND CXX_COMPILE_FLAGS
+      "-I${ZDNN_INCLUDE_DIR}"
+      "-DSPYRE_HAS_ZDNN")
+  else()
+    message(STATUS "zDNN not found; NNPA linear kernels are disabled")
+  endif()
+endif()
 
 # The MRV2 RNG must round like the Triton kernels it replaces: no contracted FMAs.
 set_source_files_properties("csrc/cpu/mrv2_kernels.cpp" "csrc/cpu/mrv2_spec_decode_kernels.cpp"
@@ -85,13 +104,13 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
     _C
     DESTINATION spyre_inference
     SOURCES ${SPYRE_EXT_SRC}
-    LIBRARIES ${OPEN_MP}
+    LIBRARIES ${SPYRE_EXT_LIBS}
     COMPILE_FLAGS ${CXX_COMPILE_FLAGS_AVX512})
   define_extension_target(
     _C_AVX2
     DESTINATION spyre_inference
     SOURCES ${SPYRE_EXT_SRC}
-    LIBRARIES ${OPEN_MP}
+    LIBRARIES ${SPYRE_EXT_LIBS}
     COMPILE_FLAGS ${CXX_COMPILE_FLAGS_AVX2})
   return()
 endif()
@@ -108,5 +127,5 @@ define_extension_target(
   _C
   DESTINATION spyre_inference
   SOURCES ${SPYRE_EXT_SRC}
-  LIBRARIES ${OPEN_MP}
+  LIBRARIES ${SPYRE_EXT_LIBS}
   COMPILE_FLAGS ${CXX_COMPILE_FLAGS})
