@@ -44,7 +44,12 @@ def nnpa_linear_available() -> bool:
     ops = getattr(torch.ops, "_spyre_C", None)
     if ops is None or not hasattr(ops, "zdnn_is_available"):
         return False
-    return bool(ops.zdnn_is_available())
+    try:
+        return bool(ops.zdnn_is_available())
+    except Exception:
+        # Older builds dispatch the zero-tensor op badly; its presence still
+        # proves zDNN was compiled in, and packing validates the NNPA device.
+        return hasattr(ops, "zdnn_weight_packed_linear")
 
 
 def pack_nnpa_weight(

@@ -50,6 +50,8 @@ TORCH_LIBRARY(_spyre_C, ops) {
 #ifdef SPYRE_HAS_ZDNN
   // NNPA linear layers: pack the [N, K] weight once, then run x [M, K] @ Wᵀ.
   ops.def("zdnn_is_available() -> bool");
+  ops.impl("zdnn_is_available", c10::DispatchKey::BackendSelect,
+           &zdnn_is_available);
   ops.impl("zdnn_is_available", torch::kCPU, &zdnn_is_available);
   ops.def("zdnn_convert_weight_packed(Tensor weight, Tensor? bias) -> Tensor");
   ops.impl("zdnn_convert_weight_packed", torch::kCPU,
