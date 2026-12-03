@@ -88,6 +88,9 @@ def main() -> int:
     parser.add_argument("--tokens", type=int, default=8)
     parser.add_argument("--prompt-tokens", type=int, default=128)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--dtype", choices=("float16", "float32", "bfloat16"), default="float16"
+    )
     parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
 
@@ -105,7 +108,7 @@ def main() -> int:
 
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
-        dtype=torch.float16,
+        dtype=getattr(torch, args.dtype),
         trust_remote_code=True,
     )
     model.eval()
