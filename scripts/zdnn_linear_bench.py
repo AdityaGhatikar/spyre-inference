@@ -54,7 +54,6 @@ def main() -> int:
         raise SystemExit("zDNN NNPA is unavailable")
     dtype = getattr(torch, args.dtype)
 
-    torch.manual_seed(0)
     weight = torch.randn((args.n, args.k), dtype=dtype)
     bias = torch.randn((args.n,), dtype=dtype)
     x = torch.randn((args.m, args.k), dtype=dtype)
