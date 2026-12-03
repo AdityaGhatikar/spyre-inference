@@ -72,6 +72,13 @@ if (S390_FOUND)
     list(APPEND CXX_COMPILE_FLAGS
       "-I${ZDNN_INCLUDE_DIR}"
       "-DSPYRE_HAS_ZDNN")
+    option(SPYRE_ZDNN_GEMV "Use the host GEMV path for small decode rows" OFF)
+    if (SPYRE_ZDNN_GEMV)
+      list(APPEND CXX_COMPILE_FLAGS "-DSPYRE_ZDNN_GEMV=1")
+      # GCC 14 ICEs on the DLFLOAT16 widen intrinsic at -O2; -O1 keeps it alive.
+      set_source_files_properties("csrc/cpu/zdnn_linear.cpp"
+        PROPERTIES COMPILE_OPTIONS "-O1")
+    endif()
   else()
     message(STATUS "zDNN not found; NNPA linear kernels are disabled")
   endif()

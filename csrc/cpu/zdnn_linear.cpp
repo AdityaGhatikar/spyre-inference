@@ -209,10 +209,13 @@ uint8_t* aligned_workspace(int64_t bytes) {
 // Decode-sized M runs on the CPU cores instead of the NNPA: a matmul with few
 // rows is bound by streaming the weight, which the NNPA does at well below
 // memory bandwidth. All threads read the same stickified DLFLOAT16 weight.
-// GCC 14.4 miscompiles the VXE DLFLOAT16 widen intrinsic when it is
-// instantiated for c10::Half. Keep the host GEMV path compiled out until that
-// is fixed; the zDNN matmul path handles every M, including decode rows.
-constexpr int64_t kGemvMaxM = 0;
+// GCC 14.4 miscompiles the VXE DLFLOAT16 widen intrinsic when the host GEMV
+// path is instantiated for c10::Half. It stays off by default; build with
+// -DSPYRE_ZDNN_GEMV=ON (which compiles this file at -O1) to test it.
+#ifndef SPYRE_ZDNN_GEMV
+#define SPYRE_ZDNN_GEMV 0
+#endif
+constexpr int64_t kGemvMaxM = SPYRE_ZDNN_GEMV ? 8 : 0;
 constexpr int64_t kGemvArrayM = 8;
 // Rows of a 64-column group swept at a time (32 KB of DLFLOAT16), so the four
 // 16-column tiles reuse it from L1 and each line is fetched from memory once.
