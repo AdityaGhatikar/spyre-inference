@@ -94,8 +94,11 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
     ) -> None:
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("HostAttentionBackendImpl supports decoder attention")
-        if alibi_slopes is not None or logits_soft_cap is not None or sinks is not None:
+        if alibi_slopes or sinks is not None:
             raise NotImplementedError("HostAttentionBackendImpl supports plain decoder attention")
+        # Spyre normalizes no soft cap to 0.0, so treat that as unset.
+        if logits_soft_cap not in (None, 0, 0.0):
+            raise NotImplementedError("HostAttentionBackendImpl does not support logits soft cap")
         self.num_heads = num_heads
         self.head_size = head_size
         self.scale = float(scale)
