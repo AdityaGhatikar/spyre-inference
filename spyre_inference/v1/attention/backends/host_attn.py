@@ -155,15 +155,33 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             q = q.to(k.dtype)
         if v.dtype != k.dtype:
             v = v.to(k.dtype)
-        return F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_mask,
-            is_causal=is_causal,
-            scale=self.scale,
-            enable_gqa=self.num_heads != self.num_kv_heads,
-        )
+        gqa = self.num_heads != self.num_kv_heads
+        try:
+            return F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                scale=self.scale,
+                enable_gqa=gqa,
+            )
+        except RuntimeError:
+            if not gqa:
+                raise
+            # Some CPU builds have a broken GQA SDPA path. Expand the KV heads
+            # only for those builds; the normal path still avoids the copies.
+            repeat = self.num_heads // self.num_kv_heads
+            k = k.repeat_interleave(repeat, dim=1)
+            v = v.repeat_interleave(repeat, dim=1)
+            return F.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                is_causal=is_causal,
+                scale=self.scale,
+            )
 
     def _forward_prefill(
         self,
