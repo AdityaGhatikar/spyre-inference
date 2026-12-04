@@ -57,10 +57,11 @@ def test_decode_gqa_matches_sdpa_reference():
     )
 
     # Use expanded KV heads for the reference: enable_gqa itself is the broken
-    # path on this CPU build, so it cannot be the oracle.
+    # path on this CPU build, so it cannot be the oracle. The KV tensor is
+    # [batch, kv_head, sequence, head].
     kv = torch.stack(
-        [torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])]
-    ).unsqueeze(0)
+        [torch.tensor([1.0, 0.0]), torch.tensor([0.0, 1.0])], dim=0
+    ).unsqueeze(0).unsqueeze(1)
     kv = kv.repeat_interleave(2, dim=1)
     expected = F.scaled_dot_product_attention(
         query.view(1, 2, 1, 2), kv, kv, scale=0.5
