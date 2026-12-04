@@ -47,6 +47,24 @@ def reshape_and_cache_kernel(key, value, k_rows, v_rows, row_index, *, k_scale=N
     else:
         key = quantize_kv(key, k_scale, k_rows.dtype)
         value = quantize_kv(value, v_scale, v_rows.dtype)
+
+    def store_rows(rows, idx, src):
+        if idx.numel() == src.shape[0]:
+            valid = idx >= 0
+            idx = idx[valid]
+            src = src[valid]
+        else:
+            # Speculative decoding reserves correction slots that are not present
+            # in the model's QKV output. Their slot mapping is PAD (-1); drop it
+            # and keep the source rows in the same order.
+            valid = idx >= 0
+            idx = idx[valid]
+        if idx.numel() != src.shape[0]:
+            raise ValueError(
+                f"KV store has {idx.numel()} slots for {src.shape[0]} source rows"
+            )
+        rows.index_copy_(0, idx, src)
+
     for h, idx in enumerate(row_index):
-        k_rows.index_copy_(0, idx, key[:, h])
-        v_rows.index_copy_(0, idx, value[:, h])
+        store_rows(k_rows, idx, key[:, h])
+        store_rows(v_rows, idx, value[:, h])
