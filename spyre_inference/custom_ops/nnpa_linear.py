@@ -18,8 +18,7 @@ The draft model loaded by the NNPA speculator stays on the host: its weights, KV
 cache, normalization, RoPE and attention never enter a Spyre or NNPA tensor. Only
 the linear projections call zDNN, which packs each ``[out, in]`` weight once and
 then runs ``x [tokens, in] @ Wᵀ``. The zDNN kernel keeps the weight packed and
-uses its host GEMV path for the short decode rows, so a batched draft step streams
-the weight once for all requests.
+runs every row count, including the short decode batches, on the NNPA.
 """
 
 from typing import cast
@@ -29,11 +28,11 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 
 def _ensure_extension() -> None:
-    ops = getattr(torch.ops, "_spyre_C", None)
+    ops = getattr(torch.ops, "_spyre_zdnn", None)
     if ops is not None and hasattr(ops, "zdnn_is_available"):
         return
     try:
-        import spyre_inference._C  # noqa: F401  # ty: ignore[unresolved-import]
+        import spyre_inference._C_ZDNN  # noqa: F401  # ty: ignore[unresolved-import]
     except ImportError:
         return
 
@@ -41,15 +40,10 @@ def _ensure_extension() -> None:
 def nnpa_linear_available() -> bool:
     """True when ``spyre_inference._C`` was built against zDNN and the NNPA exists."""
     _ensure_extension()
-    ops = getattr(torch.ops, "_spyre_C", None)
+    ops = getattr(torch.ops, "_spyre_zdnn", None)
     if ops is None or not hasattr(ops, "zdnn_is_available"):
         return False
-    try:
-        return bool(ops.zdnn_is_available())
-    except Exception:
-        # Older builds dispatch the zero-tensor op badly; its presence still
-        # proves zDNN was compiled in, and packing validates the NNPA device.
-        return hasattr(ops, "zdnn_weight_packed_linear")
+    return bool(ops.zdnn_is_available())
 
 
 def pack_nnpa_weight(
@@ -58,7 +52,7 @@ def pack_nnpa_weight(
     """Pack a host ``[out, in]`` weight and optional bias once for repeated GEMMs."""
     if not nnpa_linear_available():
         raise RuntimeError("zDNN NNPA linear is unavailable")
-    return torch.ops._spyre_C.zdnn_convert_weight_packed(
+    return torch.ops._spyre_zdnn.zdnn_convert_weight_packed(
         weight.detach().contiguous(), bias
     )
 
@@ -72,7 +66,7 @@ def nnpa_linear_forward(
     out = torch.empty(
         (flat.shape[0], out_features), dtype=x.dtype, device=x.device
     )
-    torch.ops._spyre_C.zdnn_weight_packed_linear(
+    torch.ops._spyre_zdnn.zdnn_weight_packed_linear(
         out, flat, packed, out_features
     )
     return out.view(*shape, out_features)
@@ -102,7 +96,7 @@ class NnpaLinearMethod(UnquantizedLinearMethod):
 
         weight = weight.contiguous()
         bias = cast(torch.Tensor | None, getattr(layer, "bias", None))
-        packed = torch.ops._spyre_C.zdnn_convert_weight_packed(weight, bias)
+        packed = torch.ops._spyre_zdnn.zdnn_convert_weight_packed(weight, bias)
         if hasattr(layer, "nnpa_packed_weight"):
             delattr(layer, "nnpa_packed_weight")
         layer.register_buffer("nnpa_packed_weight", packed, persistent=False)

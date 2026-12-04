@@ -61,7 +61,9 @@ _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
 
 class _DraftDeviceAction(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
-        os.environ["SPYRE_DRAFT_DEVICE"] = values
+        config = dict(getattr(namespace, "additional_config", None) or {})
+        config["draft_device"] = values
+        namespace.additional_config = config
         if hasattr(namespace, self.dest):
             delattr(namespace, self.dest)
 
@@ -873,7 +875,10 @@ class TorchSpyrePlatform(CpuPlatform):
             "speculative decoding other than DFlash/XPress": (
                 vllm_config.speculative_config is not None
                 and not vllm_config.speculative_config.use_dflash()
-                and os.environ.get("SPYRE_DRAFT_DEVICE") != "nnpa"
+                and (getattr(vllm_config, "additional_config", None) or {}).get(
+                    "draft_device"
+                )
+                != "nnpa"
             ),
             # compute_logits_local bypasses the wrapper's H2D copy of the sampled rows.
             "batch-sharded sampling": bool(parallel_config.enable_batch_sharded_sampling),

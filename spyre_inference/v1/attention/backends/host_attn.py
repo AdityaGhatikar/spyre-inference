@@ -108,10 +108,12 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
     def allocate_pages(
         cls, num_blocks: int, spec: AttentionSpec, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        shape = (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
+        # The kernel addresses storage as [page, token, head, head_size]; every
+        # slot is written before it is read, so empty pages are enough.
+        shape = (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
         return (
-            torch.zeros(shape, dtype=spec.dtype),
-            torch.zeros(shape, dtype=spec.dtype),
+            torch.empty(shape, dtype=spec.dtype),
+            torch.empty(shape, dtype=spec.dtype),
         )
 
     @classmethod
@@ -121,12 +123,128 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         num_blocks: int,
         spec: AttentionSpec,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        expected = (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size)
+        expected = (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
         if tuple(pages[0].shape) != expected:
             raise ValueError(
                 f"host KV pages {tuple(pages[0].shape)} cannot be viewed as {expected}"
             )
         return pages
+
+    def _gather(
+        self,
+        cache: torch.Tensor,
+        block_table: torch.Tensor,
+        req: int,
+        seq_len: int,
+        block_size: int,
+        window_start: int,
+    ) -> torch.Tensor:
+        blocks = block_table[req, : (seq_len + block_size - 1) // block_size].long()
+        rows = cache.index_select(0, blocks).reshape(
+            -1, self.num_kv_heads, self.head_size
+        )
+        return rows[window_start:seq_len]
+
+    def _window_start(self, seq_len: int) -> int:
+        if self.sliding_window and self.sliding_window > 0:
+            return max(0, seq_len - self.sliding_window)
+        return 0
+
+    def _sdpa(self, q, k, v, *, is_causal: bool, attn_mask=None):
+        if q.dtype != k.dtype:
+            q = q.to(k.dtype)
+        if v.dtype != k.dtype:
+            v = v.to(k.dtype)
+        return F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            scale=self.scale,
+            enable_gqa=self.num_heads != self.num_kv_heads,
+        )
+
+    def _forward_prefill(
+        self,
+        req: int,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        block_size: int,
+        start: int,
+        end: int,
+        seq_len: int,
+        output: torch.Tensor,
+    ) -> None:
+        query_len = end - start
+        window_start = self._window_start(seq_len)
+        effective_seq = seq_len - window_start
+        k = self._gather(
+            key_cache, block_table, req, seq_len, block_size, window_start
+        ).transpose(0, 1)
+        v = self._gather(
+            value_cache, block_table, req, seq_len, block_size, window_start
+        ).transpose(0, 1)
+        q = query[start:end].view(
+            query_len, self.num_heads, self.head_size
+        ).transpose(0, 1)
+        q = q.unsqueeze(0)
+        k = k.unsqueeze(0)
+        v = v.unsqueeze(0)
+        if query_len == effective_seq:
+            attended = self._sdpa(q, k, v, is_causal=True)
+        else:
+            mask = torch.ones(
+                query_len, effective_seq, dtype=torch.bool, device=q.device
+            ).tril(diagonal=effective_seq - query_len)
+            attended = self._sdpa(
+                q, k, v, is_causal=False, attn_mask=mask.unsqueeze(0).unsqueeze(0)
+            )
+        output[start:end] = attended.squeeze(0).transpose(0, 1).reshape(
+            query_len, self.num_heads * self.head_size
+        ).to(output.dtype)
+
+    def _forward_decode(
+        self,
+        requests: list[tuple[int, int, int]],
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        block_size: int,
+        output: torch.Tensor,
+    ) -> None:
+        widths = [seq - self._window_start(seq) for _, _, seq in requests]
+        max_width = max(widths)
+        num_reqs = len(requests)
+        q = torch.stack([query[start] for _, start, _ in requests])
+        k = torch.zeros(
+            (num_reqs, max_width, self.num_kv_heads, self.head_size),
+            dtype=key_cache.dtype,
+            device=query.device,
+        )
+        v = torch.zeros_like(k)
+        mask = torch.zeros((num_reqs, max_width), dtype=torch.bool, device=query.device)
+        for row, ((req, _, seq_len), width) in enumerate(zip(requests, widths)):
+            window_start = seq_len - width
+            k[row, :width] = self._gather(
+                key_cache, block_table, req, seq_len, block_size, window_start
+            )
+            v[row, :width] = self._gather(
+                value_cache, block_table, req, seq_len, block_size, window_start
+            )
+            mask[row, :width] = True
+        q = q.unsqueeze(2)
+        attended = self._sdpa(
+            q, k, v, is_causal=False, attn_mask=mask.unsqueeze(1).unsqueeze(1)
+        )
+        attended = attended.squeeze(2).reshape(
+            num_reqs, self.num_heads * self.head_size
+        ).to(output.dtype)
+        for row, (_, start, _) in enumerate(requests):
+            output[start] = attended[row]
 
     def forward(
         self,
@@ -161,46 +279,38 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         qsl = attn_metadata.query_start_loc.cpu().tolist()
         seq_lens = attn_metadata.seq_lens.cpu().tolist()
         block_table = attn_metadata.block_table
-        block_size = key_cache.shape[2]
-        repeat = self.num_heads // self.num_kv_heads
+        block_size = key_cache.shape[1]
+        decode_requests: list[tuple[int, int, int]] = []
         for req in range(len(seq_lens)):
             start, end = int(qsl[req]), int(qsl[req + 1])
             query_len = end - start
             if query_len <= 0:
                 continue
             seq_len = int(seq_lens[req])
-            blocks = block_table[req, : (seq_len + block_size - 1) // block_size].long()
-            k = key_cache.index_select(0, blocks).reshape(-1, self.num_kv_heads, self.head_size)
-            v = value_cache.index_select(0, blocks).reshape(-1, self.num_kv_heads, self.head_size)
-            window_start = 0
-            if self.sliding_window and self.sliding_window > 0:
-                window_start = max(0, seq_len - self.sliding_window)
-            k = k[window_start:seq_len].transpose(0, 1)
-            v = v[window_start:seq_len].transpose(0, 1)
-            effective_seq = seq_len - window_start
-            q = query[start:end].view(query_len, self.num_heads, self.head_size).transpose(0, 1)
-            if repeat > 1:
-                k = k.repeat_interleave(repeat, dim=0)
-                v = v.repeat_interleave(repeat, dim=0)
-            # CPU SDPA does not take fp16 on every build; the draft is small, so
-            # widen the attention math and cast the result back.
-            if q.dtype == torch.float16:
-                q, k, v = q.float(), k.float(), v.float()
             if query_len == 1:
-                attended = F.scaled_dot_product_attention(q, k, v, scale=self.scale)
-            elif query_len == effective_seq:
-                attended = F.scaled_dot_product_attention(
-                    q, k, v, scale=self.scale, is_causal=True
-                )
+                decode_requests.append((req, start, seq_len))
             else:
-                mask = torch.ones(
-                    query_len, effective_seq, dtype=torch.bool, device=q.device
-                ).tril(diagonal=effective_seq - query_len)
-                attended = F.scaled_dot_product_attention(
-                    q, k, v, attn_mask=mask, scale=self.scale
+                self._forward_prefill(
+                    req,
+                    query,
+                    key_cache,
+                    value_cache,
+                    block_table,
+                    block_size,
+                    start,
+                    end,
+                    seq_len,
+                    output,
                 )
-            output[start:end] = attended.to(output.dtype).transpose(0, 1).reshape(
-                query_len, self.num_heads * self.head_size
+        if decode_requests:
+            self._forward_decode(
+                decode_requests,
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                block_size,
+                output,
             )
         return output
 
@@ -233,7 +343,7 @@ class HostAttentionBackend(AttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        return (KVCacheLayout.LBHNC,)
+        return (KVCacheLayout.LBNHC,)
 
     @classmethod
     def supports_sliding_window(cls) -> bool:

@@ -34,7 +34,6 @@
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
 
-#include "cpu/micro_gemm/cpu_micro_gemm_zdnn.hpp"
 
 // Some packaged zdnn.h versions lack their own extern "C" guard.
 extern "C" {
@@ -60,6 +59,15 @@ constexpr int64_t kPageBytes = 4096;
     const zdnn_status status_ = (call);                                        \
     TORCH_CHECK(status_ == ZDNN_OK || status_ == ZDNN_ELEMENT_RANGE_VIOLATION, \
                 #call " failed: ", zdnn_get_status_message(status_));          \
+  } while (0)
+
+// Packing must not clamp a weight silently: the converted tensor is the only
+// copy the forward reads, so an out-of-range value would corrupt the model.
+#define ZDNN_CHECK_STRICT(call)                                                \
+  do {                                                                         \
+    const zdnn_status status_ = (call);                                        \
+    TORCH_CHECK(status_ == ZDNN_OK, #call " failed: ",                         \
+                zdnn_get_status_message(status_));                             \
   } while (0)
 
 inline int64_t div_up(int64_t a, int64_t b) { return (a + b - 1) / b; }
@@ -206,165 +214,6 @@ uint8_t* aligned_workspace(int64_t bytes) {
   return static_cast<uint8_t*>(buffer.get());
 }
 
-// Decode-sized M runs on the CPU cores instead of the NNPA: a matmul with few
-// rows is bound by streaming the weight, which the NNPA does at well below
-// memory bandwidth. All threads read the same stickified DLFLOAT16 weight.
-// GCC 14.4 miscompiles the VXE DLFLOAT16 widen intrinsic when the host GEMV
-// path is instantiated for c10::Half. It stays off by default; build with
-// -DSPYRE_ZDNN_GEMV=ON (which compiles this file at -O1) to test it.
-#ifndef SPYRE_ZDNN_GEMV
-#define SPYRE_ZDNN_GEMV 0
-#endif
-constexpr int64_t kGemvMaxM = SPYRE_ZDNN_GEMV ? 8 : 0;
-constexpr int64_t kGemvArrayM = 8;
-// Rows of a 64-column group swept at a time (32 KB of DLFLOAT16), so the four
-// 16-column tiles reuse it from L1 and each line is fetched from memory once.
-constexpr int64_t kGemvKBlock = 256;
-
-// Requests the next K block of a weight group while the current one is
-// computed, so each thread keeps many cache-line fetches in flight.
-inline void prefetch_rows(const uint16_t* rows, int64_t n) {
-  constexpr int64_t kLineBytes = 256;
-  const auto* p = reinterpret_cast<const char*>(rows);
-  for (int64_t off = 0; off < n * kStickCols * 2; off += kLineBytes) {
-    __builtin_prefetch(p + off);
-  }
-}
-
-// Splits K so the (group, split) work items divide evenly across threads;
-// otherwise e.g. 40 groups on 16 threads leaves the slowest thread 3 groups.
-int64_t gemv_k_splits(int64_t groups, int64_t K) {
-  const int64_t threads = at::get_num_threads();
-  int64_t best = 1;
-  int64_t best_items = div_up(groups, threads);
-  for (int64_t s = 2; s <= 4 && K / s >= kGemvKBlock; ++s) {
-    const int64_t items = div_up(groups * s, threads);
-    if (items * best < best_items * s) {
-      best = s;
-      best_items = items;
-    }
-  }
-  return best;
-}
-
-// out[m, :cols] = c[m, :cols] + bias for a 64-column group.
-template <typename scalar_t>
-void store_group(scalar_t* out, int64_t ldo, float* c, int64_t ldc,
-                 const uint16_t* bias, int64_t M, int64_t cols) {
-  constexpr int64_t tile_n = 16;
-  for (int64_t t = 0; t < cols; t += tile_n) {
-    const vec_op::FP32Vec16 b = cpu_micro_gemm::load_dlf16x16(bias + t);
-    const int64_t nt = std::min(tile_n, cols - t);
-    for (int64_t m = 0; m < M; ++m) {
-      float* c_row = c + m * ldc + t;
-      const vec_op::FP32Vec16 res = vec_op::FP32Vec16(c_row) + b;
-      float tmp[tile_n];
-      res.save(tmp);
-      scalar_t* o = out + m * ldo + t;
-      for (int64_t j = 0; j < nt; ++j) {
-        o[j] = static_cast<scalar_t>(tmp[j]);
-      }
-    }
-  }
-}
-
-template <typename scalar_t>
-void gemv_packed_linear(scalar_t* out, int64_t ldo, const scalar_t* mat1,
-                        int64_t lda, const uint8_t* w_base,
-                        const uint8_t* b_base, int64_t M, int64_t N,
-                        int64_t K) {
-  using gemm_t = cpu_micro_gemm::TileGemmDLF16<float>;
-  constexpr int64_t tile_n = gemm_t::NSize;
-  const int64_t group_bytes = stick_bytes(K, kStickCols);
-  const int64_t groups = div_up(N, kStickCols);
-  const int64_t splits = gemv_k_splits(groups, K);
-  const int64_t split_k = div_up(K, splits);
-  const int64_t ldp = groups * kStickCols;
-
-  // Widen the activation once so the micro-kernel splats it straight from
-  // memory instead of converting inside the K loop.
-  thread_local std::vector<float> a_fp32;
-  thread_local std::vector<float> partial;
-  a_fp32.resize(M * K);
-  for (int64_t m = 0; m < M; ++m) {
-    for (int64_t k = 0; k < K; ++k) {
-      a_fp32[m * K + k] = static_cast<float>(mat1[m * lda + k]);
-    }
-  }
-  const float* a = a_fp32.data();
-  if (splits > 1) {
-    partial.resize(splits * M * ldp);
-  }
-  float* p = partial.data();
-
-  auto bias_of = [&](int64_t g) {
-    return reinterpret_cast<const uint16_t*>(b_base + g * kPageBytes);
-  };
-
-  at::parallel_for(0, groups * splits, 1, [&](int64_t begin, int64_t end) {
-    alignas(64) float c[kGemvArrayM * kStickCols];
-    for (int64_t item = begin; item < end; ++item) {
-      const int64_t g = item / splits;
-      const int64_t s = item % splits;
-      const int64_t k0 = s * split_k;
-      const int64_t k1 = std::min(K, k0 + split_k);
-      const int64_t cols = std::min(kStickCols, N - g * kStickCols);
-      const auto* wg =
-          reinterpret_cast<const uint16_t*>(w_base + g * group_bytes);
-      for (int64_t kb = k0; kb < k1; kb += kGemvKBlock) {
-        const int32_t kn = std::min(kGemvKBlock, k1 - kb);
-        if (kb + kGemvKBlock < k1) {
-          prefetch_rows(wg + (kb + kGemvKBlock) * kStickCols,
-                        std::min(kGemvKBlock, k1 - kb - kGemvKBlock));
-        } else if (item + 1 < end) {
-          const int64_t g1 = (item + 1) / splits;
-          const int64_t kb1 = (item + 1) % splits * split_k;
-          prefetch_rows(
-              reinterpret_cast<const uint16_t*>(w_base + g1 * group_bytes) +
-                  kb1 * kStickCols,
-              std::min(kGemvKBlock, K - kb1));
-        }
-        for (int64_t t = 0; t < cols; t += tile_n) {
-          for (int64_t m0 = 0; m0 < M; m0 += gemm_t::MaxMSize) {
-            gemm_t::gemm(a + m0 * K + kb, wg + kb * kStickCols + t,
-                         c + m0 * kStickCols + t,
-                         std::min<int64_t>(gemm_t::MaxMSize, M - m0), kn, K,
-                         kStickCols, kb != k0);
-          }
-        }
-      }
-      if (splits == 1) {
-        store_group(out + g * kStickCols, ldo, c, kStickCols, bias_of(g), M,
-                    cols);
-      } else {
-        for (int64_t m = 0; m < M; ++m) {
-          std::memcpy(p + (s * M + m) * ldp + g * kStickCols,
-                      c + m * kStickCols, cols * sizeof(float));
-        }
-      }
-    }
-  });
-
-  if (splits == 1) {
-    return;
-  }
-  at::parallel_for(0, groups, 1, [&](int64_t begin, int64_t end) {
-    for (int64_t g = begin; g < end; ++g) {
-      const int64_t cols = std::min(kStickCols, N - g * kStickCols);
-      float* c = p + g * kStickCols;
-      for (int64_t s = 1; s < splits; ++s) {
-        for (int64_t m = 0; m < M; ++m) {
-          const float* src = c + (s * M + m) * ldp;
-          for (int64_t j = 0; j < cols; ++j) {
-            c[m * ldp + j] += src[j];
-          }
-        }
-      }
-      store_group(out + g * kStickCols, ldo, c, ldp, bias_of(g), M, cols);
-    }
-  });
-}
-
 }  // namespace
 
 bool zdnn_is_available() { return zdnn_is_nnpa_installed(); }
@@ -409,11 +258,11 @@ at::Tensor zdnn_convert_weight_packed(const at::Tensor& weight,
                  K, n);
       TORCH_CHECK(static_cast<int64_t>(zw.zt.buffer_size) == stick_bytes(K, n),
                   "zDNN linear: unexpected stickified weight size");
-      ZDNN_CHECK(zdnn_transform_ztensor(&zw.zt, w.data_ptr()));
+      ZDNN_CHECK_STRICT(zdnn_transform_ztensor(&zw.zt, w.data_ptr()));
 
       const at::Tensor bn = b.narrow(0, n0, n).contiguous();
       ZTensor zb(ZDNN_1D, type, b_base + g * kPageBytes, false, n);
-      ZDNN_CHECK(zdnn_transform_ztensor(&zb.zt, bn.data_ptr()));
+      ZDNN_CHECK_STRICT(zdnn_transform_ztensor(&zb.zt, bn.data_ptr()));
     }
   });
   return packed;
@@ -444,23 +293,6 @@ void zdnn_weight_packed_linear(at::Tensor& out, const at::Tensor& mat1,
 
   uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
   uint8_t* b_base = w_base + stick_bytes(K, N);
-  if constexpr (kGemvMaxM > 0) {
-    if (M <= kGemvMaxM) {
-      AT_DISPATCH_SWITCH(
-          mat1.scalar_type(), "zdnn_gemv",
-          AT_DISPATCH_CASE_REDUCED_FLOATING_TYPES([&] {
-            gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
-                                         mat1.data_ptr<scalar_t>(),
-                                         mat1.stride(0), w_base, b_base, M, N, K);
-          }) AT_DISPATCH_CASE(at::kFloat, [&] {
-            gemv_packed_linear<scalar_t>(out.data_ptr<scalar_t>(), out.stride(0),
-                                         mat1.data_ptr<scalar_t>(),
-                                         mat1.stride(0), w_base, b_base, M, N, K);
-          }));
-      return;
-    }
-  }
-
   const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
   const auto& limits = nnpa_limits();
   const int64_t n_chunk = std::min(max_n_chunk(K), N);

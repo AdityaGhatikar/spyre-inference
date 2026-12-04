@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import torch
 
 MAX_DFLASH_BATCH_SIZE = 4
 MAX_NNPA_DRAFT_BATCH_SIZE = 32
+
+
+def _draft_device(config) -> str | None:
+    return (getattr(config, "additional_config", None) or {}).get("draft_device")
 
 
 def normalize_speculative_config(engine_args) -> None:
@@ -35,7 +37,7 @@ def normalize_speculative_config(engine_args) -> None:
         if engine_args.enable_prefix_caching is None:
             engine_args.enable_prefix_caching = False
         return
-    if os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa" and method == "draft_model":
+    if _draft_device(engine_args) == "nnpa" and method == "draft_model":
         spec = dict(spec)
         if "max_model_len" not in spec and engine_args.max_model_len is not None:
             spec["max_model_len"] = engine_args.max_model_len
@@ -152,58 +154,56 @@ def validate_dflash_config(config) -> None:
 
 def validate_nnpa_draft_config(config) -> None:
     """Validate the standalone AR draft model when it is routed to NNPA."""
-    draft_device = os.environ.get("SPYRE_DRAFT_DEVICE")
+    draft_device = _draft_device(config)
     if draft_device is None:
         return
     if draft_device != "nnpa":
         raise ValueError(
-            "SPYRE_DRAFT_DEVICE currently supports only 'nnpa': the host-resident "
+            "additional_config['draft_device'] currently supports only 'nnpa': the host-resident "
             "draft with zDNN linears replaces the HF-on-Spyre path"
         )
 
     spec = config.speculative_config
     if spec is None:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires --speculative-config")
+        raise ValueError("additional_config['draft_device'] requires --speculative-config")
     if not spec.uses_draft_model():
         raise ValueError(
-            "SPYRE_DRAFT_DEVICE supports only method='draft_model'"
+            "additional_config['draft_device'] supports only method='draft_model'"
         )
     draft = spec.draft_model_config
     if draft is None:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires a draft model")
+        raise ValueError("additional_config['draft_device'] requires a draft model")
 
     parallel = config.parallel_config
-    if parallel.tensor_parallel_size < 1 or parallel.pipeline_parallel_size != 1:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires TP>=1 and PP=1")
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("additional_config['draft_device'] requires PP=1")
     if config.scheduler_config.max_num_seqs > MAX_NNPA_DRAFT_BATCH_SIZE:
         raise ValueError(
-            f"SPYRE_DRAFT_DEVICE supports max_num_seqs <= "
+            f"additional_config['draft_device'] supports max_num_seqs <= "
             f"{MAX_NNPA_DRAFT_BATCH_SIZE}"
         )
-    if config.model_config.dtype != torch.float16:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires float16")
     if config.model_config.quantization is not None or draft.quantization is not None:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires unquantized weights")
+        raise ValueError("additional_config['draft_device'] requires unquantized weights")
     if spec.enable_adaptive_verification:
         raise ValueError(
-            "SPYRE_DRAFT_DEVICE does not provide draft confidence logits; "
+            "additional_config['draft_device'] does not provide draft confidence logits; "
             "disable adaptive verification"
         )
     if spec.draft_sample_method != "greedy":
-        raise ValueError("SPYRE_DRAFT_DEVICE uses greedy draft proposals")
+        raise ValueError("additional_config['draft_device'] uses greedy draft proposals")
     if spec.use_heterogeneous_vocab:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires the target vocabulary")
+        raise ValueError("additional_config['draft_device'] requires the target vocabulary")
     if config.model_config.is_multimodal_model or draft.is_multimodal_model:
-        raise ValueError("SPYRE_DRAFT_DEVICE supports text-only models")
+        raise ValueError("additional_config['draft_device'] supports text-only models")
     if spec.num_speculative_tokens is None or spec.num_speculative_tokens < 1:
-        raise ValueError("SPYRE_DRAFT_DEVICE requires num_speculative_tokens >= 1")
+        raise ValueError("additional_config['draft_device'] requires num_speculative_tokens >= 1")
 
     minimum_budget = config.scheduler_config.max_num_seqs * (
         spec.num_speculative_tokens + 2
     )
     if config.scheduler_config.max_num_batched_tokens < minimum_budget:
         raise ValueError(
-            "SPYRE_DRAFT_DEVICE requires max_num_batched_tokens >= "
+            "additional_config['draft_device'] requires max_num_batched_tokens >= "
             f"{minimum_budget} for the target and draft slots"
         )
 
@@ -211,6 +211,6 @@ def validate_nnpa_draft_config(config) -> None:
     draft_vocab = draft.get_vocab_size()
     if target_vocab != draft_vocab:
         raise ValueError(
-            f"SPYRE_DRAFT_DEVICE requires the target vocabulary "
+            f"additional_config['draft_device'] requires the target vocabulary "
             f"({target_vocab}) and draft vocabulary ({draft_vocab}) to match"
         )

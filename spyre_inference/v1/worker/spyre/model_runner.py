@@ -18,7 +18,6 @@ A thin coordinator: every method here delegates to the component module
 that owns the concern.
 """
 
-import os
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -59,7 +58,10 @@ class SpyreModelRunnerV2(GPUModelRunner):
                 self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
             elif (
                 self.speculative_config.uses_draft_model()
-                and os.environ.get("SPYRE_DRAFT_DEVICE") == "nnpa"
+                and (getattr(vllm_config, "additional_config", None) or {}).get(
+                    "draft_device"
+                )
+                == "nnpa"
             ):
                 from spyre_inference.v1.worker.spyre.nnpa_draft_speculator import (
                     SpyreNnpaDraftSpeculator,

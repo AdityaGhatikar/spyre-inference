@@ -199,10 +199,6 @@ def _torch_prepare_prefill_inputs(
     return total_expanded
 
 
-# ``StandaloneARSpeculator._prefill`` looks this name up at call time.
-standalone_ar.prepare_prefill_inputs = _torch_prepare_prefill_inputs  # type: ignore[assignment]
-
-
 class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
     """Standalone AR draft on the host, with its linears on the NNPA."""
 
@@ -224,6 +220,16 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
 
     def capture(self) -> None:
         pass
+
+    def _prefill(self, *args: Any, **kwargs: Any):
+        # Upstream looks the kernel up at call time. Patch it only for this
+        # call so importing this module does not change another speculator.
+        original = standalone_ar.prepare_prefill_inputs
+        standalone_ar.prepare_prefill_inputs = _torch_prepare_prefill_inputs
+        try:
+            return super()._prefill(*args, **kwargs)
+        finally:
+            standalone_ar.prepare_prefill_inputs = original
 
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]

@@ -59,26 +59,22 @@ set(SPYRE_EXT_SRC
   "csrc/cpu/torch_bindings.cpp")
 set(SPYRE_EXT_LIBS ${OPEN_MP})
 
-# zDNN offloads the draft model's linears to the NNPA (z16+). It is available only
-# on s390x and is optional at build time; without it the zDNN draft path is
-# unavailable rather than silently running its linears on the host.
+# zDNN offloads the draft model's linears to the NNPA (z16+). Build it as a
+# separate extension so a host without libzdnn can still import _C; without
+# zDNN the extension contains only an availability stub.
+set(SPYRE_ZDNN_SRC "csrc/cpu/zdnn_stub.cpp")
+set(SPYRE_ZDNN_LIBS "")
+set(SPYRE_ZDNN_FLAGS "")
 if (S390_FOUND)
   find_path(ZDNN_INCLUDE_DIR zdnn.h)
   find_library(ZDNN_LIB zdnn)
   if (ZDNN_INCLUDE_DIR AND ZDNN_LIB)
     message(STATUS "zDNN found: ${ZDNN_LIB}")
-    list(APPEND SPYRE_EXT_SRC "csrc/cpu/zdnn_linear.cpp")
-    list(APPEND SPYRE_EXT_LIBS ${ZDNN_LIB})
-    list(APPEND CXX_COMPILE_FLAGS
-      "-I${ZDNN_INCLUDE_DIR}"
-      "-DSPYRE_HAS_ZDNN")
-    option(SPYRE_ZDNN_GEMV "Use the host GEMV path for small decode rows" OFF)
-    if (SPYRE_ZDNN_GEMV)
-      list(APPEND CXX_COMPILE_FLAGS "-DSPYRE_ZDNN_GEMV=1")
-      # GCC 14 ICEs on the DLFLOAT16 widen intrinsic at -O2; -O1 keeps it alive.
-      set_source_files_properties("csrc/cpu/zdnn_linear.cpp"
-        PROPERTIES COMPILE_OPTIONS "-O1")
-    endif()
+    set(SPYRE_ZDNN_SRC
+      "csrc/cpu/zdnn_bindings.cpp"
+      "csrc/cpu/zdnn_linear.cpp")
+    set(SPYRE_ZDNN_LIBS ${ZDNN_LIB})
+    set(SPYRE_ZDNN_FLAGS "-I${ZDNN_INCLUDE_DIR}" "-DSPYRE_HAS_ZDNN")
   else()
     message(STATUS "zDNN not found; NNPA linear kernels are disabled")
   endif()
@@ -119,6 +115,12 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
     SOURCES ${SPYRE_EXT_SRC}
     LIBRARIES ${SPYRE_EXT_LIBS}
     COMPILE_FLAGS ${CXX_COMPILE_FLAGS_AVX2})
+  define_extension_target(
+    _C_ZDNN
+    DESTINATION spyre_inference
+    SOURCES ${SPYRE_ZDNN_SRC}
+    LIBRARIES ${SPYRE_ZDNN_LIBS}
+    COMPILE_FLAGS ${CXX_COMPILE_FLAGS} ${SPYRE_ZDNN_FLAGS})
   return()
 endif()
 
@@ -136,3 +138,9 @@ define_extension_target(
   SOURCES ${SPYRE_EXT_SRC}
   LIBRARIES ${SPYRE_EXT_LIBS}
   COMPILE_FLAGS ${CXX_COMPILE_FLAGS})
+define_extension_target(
+  _C_ZDNN
+  DESTINATION spyre_inference
+  SOURCES ${SPYRE_ZDNN_SRC}
+  LIBRARIES ${SPYRE_ZDNN_LIBS}
+  COMPILE_FLAGS ${CXX_COMPILE_FLAGS} ${SPYRE_ZDNN_FLAGS})
