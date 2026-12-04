@@ -254,7 +254,10 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
                 value_cache, block_table, req, seq_len, block_size, window_start
             )
             mask[row, :width] = True
+        # SDPA wants [batch, heads, seq, head]; the cache is [page, token, head, head].
         q = q.unsqueeze(2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
         attended = self._sdpa(
             q, k, v, is_causal=False, attn_mask=mask.unsqueeze(1).unsqueeze(1)
         )
