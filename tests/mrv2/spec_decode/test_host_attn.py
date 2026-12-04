@@ -56,15 +56,13 @@ def test_decode_gqa_matches_sdpa_reference():
         None, query, key, value, (key_cache, value_cache), metadata, output
     )
 
+    # Use expanded KV heads for the reference: enable_gqa itself is the broken
+    # path on this CPU build, so it cannot be the oracle.
+    kv = torch.stack(
+        [torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])]
+    ).unsqueeze(0)
+    kv = kv.repeat_interleave(2, dim=1)
     expected = F.scaled_dot_product_attention(
-        query.view(1, 2, 1, 2),
-        torch.stack(
-            [torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])]
-        ).unsqueeze(0),
-        torch.stack(
-            [torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])]
-        ).unsqueeze(0),
-        scale=0.5,
-        enable_gqa=True,
+        query.view(1, 2, 1, 2), kv, kv, scale=0.5
     ).reshape(1, 4)
     torch.testing.assert_close(output, expected)
