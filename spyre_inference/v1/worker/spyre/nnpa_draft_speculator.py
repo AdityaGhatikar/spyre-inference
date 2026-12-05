@@ -104,6 +104,9 @@ def _hostify_attention(model: nn.Module) -> None:
         if isinstance(old, HostAttentionBackendImpl):
             continue
         module.attn_backend = HostAttentionBackend
+        # The host model has no vLLM PrivateUse1 kernels; call the Python
+        # attention function directly instead of the registered torch op.
+        module.use_direct_call = True
         module.impl = HostAttentionBackendImpl(
             num_heads=old.num_heads,
             head_size=old.head_size,
@@ -163,9 +166,9 @@ def _torch_prepare_prefill_inputs(
     num_reqs = input_batch.num_reqs
     qsl = input_batch.query_start_loc.tolist()
     seq_lens = input_batch.seq_lens.tolist()
-    rejected = num_rejected.tolist()
-    sampled = last_sampled.tolist()
-    idx_mapping = input_batch.idx_mapping.tolist()
+    rejected = num_rejected.reshape(-1).tolist()
+    sampled = last_sampled.reshape(-1).tolist()
+    idx_mapping = input_batch.idx_mapping.reshape(-1).tolist()
     input_ids = input_batch.input_ids.tolist()
     positions = input_batch.positions.tolist()
 

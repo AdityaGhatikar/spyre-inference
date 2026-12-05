@@ -47,14 +47,6 @@ def reshape_and_cache_kernel(key, value, k_rows, v_rows, row_index, *, k_scale=N
     else:
         key = quantize_kv(key, k_scale, k_rows.dtype)
         value = quantize_kv(value, v_scale, v_rows.dtype)
-
-    def store_rows(rows, idx, src):
-        # Speculative decoding reserves correction slots that are not present in
-        # the model's QKV output. Their slot mapping is PAD (-1); drop it. This
-        # must stay tensor-only: a Python shape branch is unguardable in Dynamo.
-        idx = idx[idx >= 0]
-        rows.index_copy_(0, idx, src)
-
     for h, idx in enumerate(row_index):
-        store_rows(k_rows, idx, key[:, h])
-        store_rows(v_rows, idx, value[:, h])
+        k_rows.index_copy_(0, idx, key[:, h])
+        v_rows.index_copy_(0, idx, value[:, h])

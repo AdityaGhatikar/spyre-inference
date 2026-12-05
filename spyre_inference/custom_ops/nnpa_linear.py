@@ -96,11 +96,19 @@ class NnpaLinearMethod(UnquantizedLinearMethod):
 
         weight = weight.contiguous()
         bias = cast(torch.Tensor | None, getattr(layer, "bias", None))
+        # Logits routinely exceed fp16's range; run the LM head in fp32 so the
+        # zDNN output unstick cannot saturate them. Hidden-state projections
+        # stay in the model dtype.
+        compute_dtype = torch.float32 if is_lm_head else weight.dtype
+        weight = weight.to(compute_dtype)
+        if bias is not None:
+            bias = bias.to(compute_dtype)
         packed = torch.ops._spyre_zdnn.zdnn_convert_weight_packed(weight, bias)
         if hasattr(layer, "nnpa_packed_weight"):
             delattr(layer, "nnpa_packed_weight")
         layer.register_buffer("nnpa_packed_weight", packed, persistent=False)
         layer.nnpa_out_features = weight.shape[0]
+        layer.nnpa_compute_dtype = compute_dtype
 
         # The packed tensor is the only copy the forward reads. Keep the LM-head
         # parameter, which may be tied to the embedding matrix.
@@ -120,4 +128,9 @@ class NnpaLinearMethod(UnquantizedLinearMethod):
             )
         packed = cast(torch.Tensor, getattr(layer, "nnpa_packed_weight"))
         out_features = cast(int, getattr(layer, "nnpa_out_features"))
+        compute_dtype = cast(
+            torch.dtype, getattr(layer, "nnpa_compute_dtype", x.dtype)
+        )
+        if x.dtype != compute_dtype:
+            x = x.to(compute_dtype)
         return nnpa_linear_forward(x, packed, out_features)

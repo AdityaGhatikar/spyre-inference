@@ -42,7 +42,7 @@ def test_decode_gqa_matches_sdpa_reference():
     key = torch.tensor([[[0.0, 1.0]]])
     value = torch.tensor([[[0.0, 1.0]]])
     query = torch.tensor([[[1.0, 0.0], [0.0, 1.0]]])
-    output = torch.empty(1, 4)
+    output = torch.empty(1, 2, 2)
 
     metadata = HostAttentionMetadata(
         num_actual_tokens=1,
@@ -65,5 +65,5 @@ def test_decode_gqa_matches_sdpa_reference():
     kv = kv.repeat_interleave(2, dim=1)
     expected = F.scaled_dot_product_attention(
         query.view(1, 2, 1, 2), kv, kv, scale=0.5
-    ).reshape(1, 4)
+    ).squeeze(2)
     torch.testing.assert_close(output, expected)

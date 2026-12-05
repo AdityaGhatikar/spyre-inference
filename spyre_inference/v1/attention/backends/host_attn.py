@@ -223,9 +223,8 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             attended = self._sdpa(
                 q, k, v, is_causal=False, attn_mask=mask.unsqueeze(0).unsqueeze(0)
             )
-        output[start:end] = attended.squeeze(0).transpose(0, 1).reshape(
-            query_len, self.num_heads * self.head_size
-        ).to(output.dtype)
+        # Attention.forward passes the impl a [tokens, heads, head_size] output.
+        output[start:end] = attended.squeeze(0).transpose(0, 1).to(output.dtype)
 
     def _forward_decode(
         self,
@@ -264,9 +263,7 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         attended = self._sdpa(
             q, k, v, is_causal=False, attn_mask=mask.unsqueeze(1).unsqueeze(1)
         )
-        attended = attended.squeeze(2).reshape(
-            num_reqs, self.num_heads * self.head_size
-        ).to(output.dtype)
+        attended = attended.squeeze(2).to(output.dtype)
         for row, (_, start, _) in enumerate(requests):
             output[start] = attended[row]
 
